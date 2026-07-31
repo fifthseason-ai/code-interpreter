@@ -250,7 +250,30 @@ ENV LAUNCHER_ROOT_DISK=/sandbox-rootfs.img \
 
 FROM sandbox-runner-base AS sandbox-runner
 
+# VI-548 (fifthseason fork): break the usrmerge symlink so /usr/sbin and /usr/bin
+# are independent mount points.
+#
+# The runner base is Fedora, where /usr/sbin is a symlink to bin. The sandbox
+# rootfs is Debian, where they are separate directories and nsjail ships in
+# /usr/sbin. start-direct-sandbox.sh binds both, expecting them to be distinct:
+# with the symlink in place the /usr/sbin bind lands on /usr/bin and the later
+# /usr/bin bind overwrites it, so /usr/sbin/nsjail disappears and the entrypoint
+# smoke test dies with an empty log. Fedora keeps every sbin binary in /usr/bin
+# anyway, and /usr/bin is on PATH, so replacing the link with a real (empty)
+# directory costs nothing and lets both binds land where upstream intends.
+RUN if [ -L /usr/sbin ]; then rm -f /usr/sbin && mkdir -p /usr/sbin; fi
+
 COPY --from=sandbox-build / /sandbox-rootfs/
+
+# VI-548 (fifthseason fork): bake the rendered /pkgs tree into the direct-NsJail
+# rootfs, mirroring what sandbox-runner-baked does for the microVM path.
+# Upstream leaves this variant empty and expects the language runtimes to arrive
+# through the /host-packages bind mount, which means shipping several GB of
+# compiled Python/Node/Bun to every host and compiling them there. On a small
+# instance that is hours of CPU we do not have. start-direct-sandbox.sh binds
+# "$ROOTFS/pkgs" first and only overrides it when /host-packages exists, so this
+# stays fully backward-compatible with the host-mount deployment.
+COPY --from=package-builder /pkgs /sandbox-rootfs/pkgs
 
 RUN sed -i '/^cgroup_mem_swap_max/d' /sandbox-rootfs/sandbox_api/config/sandbox.cfg
 
