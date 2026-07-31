@@ -1,0 +1,204 @@
+# Fifth Season / VI-548 — Code Interpreter, direct-NsJail deployment.
+#
+# Why a separate file instead of an override: the upstream compose always maps
+# ${KVM_DEVICE_PATH:-/dev/kvm} into sandbox-runner, and Compose merges `devices`
+# lists by appending — an override cannot remove it. On a non-metal EC2 instance
+# /dev/kvm does not exist and the container refuses to start, so the mapping has
+# to be absent from the file itself.
+#
+# Isolation note: NsJail-only shares the host kernel. Acceptable while the only
+# people who can trigger executions are the devs. Move to a *.metal instance and
+# the upstream compose (KVM microVM) before real users arrive.
+#
+# Images default to the locally built tags so this file can be smoke-tested on a
+# dev box; in AWS set the CODEAPI_IMAGE_* vars to the ECR URIs.
+
+services:
+    api:
+        image: ${CODEAPI_IMAGE_API:-code-interpreter-api:latest}
+        container_name: codeapi-api
+        restart: unless-stopped
+        # Bound to localhost: core reaches it over the private network only.
+        # Never publish this port to 0.0.0.0.
+        ports:
+            - "${CODEAPI_BIND_ADDR:-127.0.0.1}:3112:3112"
+        environment:
+            - LOCAL_MODE=false
+            - CODEAPI_HARDENED_SANDBOX_MODE=true
+            - CODEAPI_AUTH_PROVIDER=librechat-jwt
+            - CODEAPI_JWT_ISSUER=${CODEAPI_JWT_ISSUER:-librechat}
+            - CODEAPI_JWT_AUDIENCE=${CODEAPI_JWT_AUDIENCE:-codeapi}
+            - CODEAPI_JWT_ALLOWED_ALGS=${CODEAPI_JWT_ALLOWED_ALGS:-EdDSA}
+            - CODEAPI_JWT_KID=${CODEAPI_JWT_KID:-lc-codeapi-2026-05}
+            - CODEAPI_JWT_PUBLIC_KEY=${CODEAPI_JWT_PUBLIC_KEY:?la clave publica es obligatoria}
+            - CODEAPI_JWT_SINGLE_TENANT_ID=${CODEAPI_JWT_SINGLE_TENANT_ID:-}
+            - CODEAPI_TENANT_ISOLATION_STRICT=${CODEAPI_TENANT_ISOLATION_STRICT:-true}
+            - CODEAPI_HTTP_JSON_LIMIT=50mb
+            - SERVICE_PORT=3112
+            - SANDBOX_ENDPOINT=http://sandbox-runner:2000/api/v2
+            - EGRESS_GATEWAY_URL=http://egress_gateway:3190
+            - FILE_SERVER_URL=http://file_server:3000
+            - TOOL_CALL_SERVER_URL=http://tool_call_server:3033
+            - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:?token interno obligatorio}
+            - REDIS_HOST=redis
+            - REDIS_PORT=6379
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:?password de redis obligatoria}
+        depends_on:
+            - redis
+            - tool_call_server
+
+    service-worker:
+        image: ${CODEAPI_IMAGE_WORKER:-code-interpreter-service-worker:latest}
+        container_name: codeapi-worker
+        restart: unless-stopped
+        environment:
+            - LOCAL_MODE=false
+            - CODEAPI_HARDENED_SANDBOX_MODE=true
+            - CODEAPI_AUTH_PROVIDER=librechat-jwt
+            - CODEAPI_TENANT_ISOLATION_STRICT=${CODEAPI_TENANT_ISOLATION_STRICT:-true}
+            - CODEAPI_EXECUTION_MANIFEST_PRIVATE_KEY=${CODEAPI_EXECUTION_MANIFEST_PRIVATE_KEY:?manifest key obligatoria}
+            - SANDBOX_ENDPOINT=http://sandbox-runner:2000/api/v2
+            - EGRESS_GATEWAY_URL=http://egress_gateway:3190
+            - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:?token interno obligatorio}
+            - REDIS_HOST=redis
+            - REDIS_PORT=6379
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:?password de redis obligatoria}
+            - PYTHON_CONCURRENCY=${PYTHON_CONCURRENCY:-1}
+            - OTHER_CONCURRENCY=${OTHER_CONCURRENCY:-4}
+            - WORKER_HEALTH_PORT=3113
+        depends_on:
+            redis:
+                condition: service_started
+            sandbox-runner:
+                condition: service_healthy
+
+    egress_gateway:
+        image: ${CODEAPI_IMAGE_EGRESS:-code-interpreter-egress_gateway:latest}
+        container_name: codeapi-egress
+        restart: unless-stopped
+        environment:
+            - SERVICE_NAME=egress-gateway
+            - CODEAPI_HARDENED_SANDBOX_MODE=true
+            - CODEAPI_EGRESS_LEDGER_REQUIRED=true
+            - EGRESS_GATEWAY_PORT=3190
+            - EGRESS_GATEWAY_FILE_SERVER_URL=http://file_server:3000
+            - EGRESS_GATEWAY_TOOL_CALL_SERVER_URL=http://tool_call_server:3033
+            - EGRESS_GATEWAY_MAX_TOOL_CALL_BYTES=1048576
+            - CODEAPI_EGRESS_GRANT_SECRET=${CODEAPI_EGRESS_GRANT_SECRET:?grant secret obligatorio}
+            - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:?token interno obligatorio}
+            - REDIS_HOST=redis
+            - REDIS_PORT=6379
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:?password de redis obligatoria}
+        depends_on:
+            - file_server
+            - tool_call_server
+            - redis
+
+    tool_call_server:
+        image: ${CODEAPI_IMAGE_TOOLCALL:-code-interpreter-tool_call_server:latest}
+        container_name: codeapi-toolcall
+        restart: unless-stopped
+        environment:
+            - TOOL_CALL_SERVER_PORT=3033
+            - TOOL_CALL_REQUEST_TIMEOUT=300000
+            - TOOL_CALL_SESSION_EXPIRY=600
+            - REDIS_HOST=redis
+            - REDIS_PORT=6379
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:?password de redis obligatoria}
+            - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:?token interno obligatorio}
+        depends_on:
+            - redis
+
+    # NO `devices:` here on purpose — see the header. KVM_ENABLED=false selects
+    # start-direct-sandbox.sh, and the fifthseason image bakes /pkgs into the
+    # rootfs so no /host-packages mount is needed either.
+    sandbox-runner:
+        image: ${CODEAPI_IMAGE_SANDBOX:-code-interpreter-sandbox-runner:nsjail}
+        container_name: codeapi-sandbox
+        restart: unless-stopped
+        # El modo NsJail directo necesita remontar cgroupfs y hacer unshare.
+        # Sin esto no arranca. OJO: privileged = root efectivo en el host.
+        privileged: true
+        cgroup: host
+        environment:
+            - KVM_ENABLED=false
+            - CODEAPI_HARDENED_SANDBOX_MODE=true
+            - EGRESS_GATEWAY_URL=http://egress_gateway:3190
+            - SANDBOX_EXECUTE_BODY_LIMIT=50mb
+            - SANDBOX_PACKAGES_DIRECTORY=/pkgs
+            - SANDBOX_LOG_LEVEL=INFO
+            - SANDBOX_OUTPUT_MAX_SIZE=65536
+            - SANDBOX_MAX_CONCURRENT_JOBS=${SANDBOX_MAX_CONCURRENT_JOBS:-4}
+            - SANDBOX_PER_JOB_UIDS=true
+            - SANDBOX_JOB_UID_BASE=200000
+            - SANDBOX_JOB_GID_BASE=200000
+            - SANDBOX_WORKSPACE_REAPER_MAX_AGE_SECONDS=3600
+            - SANDBOX_RUN_TIMEOUT=300000
+            - SANDBOX_RUN_CPU_TIME=300000
+            - SANDBOX_COMPILE_TIMEOUT=30000
+            - SANDBOX_ALLOWED_LOCAL_NETWORK_PORT=3190
+            - SANDBOX_FORWARD_TARGET=egress_gateway:3190
+            - SANDBOX_REQUIRE_EGRESS_MANIFEST=true
+            - SANDBOX_EXECUTION_MANIFEST_PUBLIC_KEY=${SANDBOX_EXECUTION_MANIFEST_PUBLIC_KEY:?manifest public key obligatoria}
+        depends_on:
+            egress_gateway:
+                condition: service_healthy
+        healthcheck:
+            # VI-548: upstream's /usr/local/bin/sandbox-runner-healthcheck.sh is
+            # unreachable in direct-NsJail mode -- start-direct-sandbox.sh binds
+            # the sandbox rootfs over /usr/local and hides it. The image has no
+            # curl or wget either, so probe the API with bash builtins only.
+            # CMD-SHELL would run this under /bin/sh (dash), and /dev/tcp is a
+            # bash builtin -- so bash has to be invoked explicitly.
+            test:
+                - CMD
+                - bash
+                - -c
+                - 'exec 3<>/dev/tcp/127.0.0.1/2000 && printf "GET /api/v2/health HTTP/1.0\r\n\r\n" >&3 && head -1 <&3 | grep -q " 200"'
+            interval: 10s
+            timeout: 5s
+            retries: 30
+            start_period: 30s
+
+    file_server:
+        image: ${CODEAPI_IMAGE_FILESERVER:-code-interpreter-file_server:latest}
+        container_name: codeapi-fileserver
+        restart: unless-stopped
+        environment:
+            - MINIO_BUCKET=${MINIO_BUCKET:-codeapi}
+            - MINIO_ENDPOINT=minio
+            - MINIO_PORT=9000
+            - MINIO_USE_SSL=false
+            - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY:?minio access key obligatoria}
+            - MINIO_SECRET_KEY=${MINIO_SECRET_KEY:?minio secret key obligatoria}
+            - FILE_SERVER_PORT=3000
+            - REDIS_HOST=redis
+            - REDIS_PORT=6379
+            - REDIS_PASSWORD=${CODEAPI_REDIS_PASSWORD:?password de redis obligatoria}
+            - CODEAPI_INTERNAL_SERVICE_TOKEN=${CODEAPI_INTERNAL_SERVICE_TOKEN:?token interno obligatorio}
+        depends_on:
+            - minio
+            - redis
+
+    redis:
+        image: redis:7-alpine
+        container_name: codeapi-redis
+        restart: unless-stopped
+        command: redis-server --requirepass ${CODEAPI_REDIS_PASSWORD:?password de redis obligatoria}
+        volumes:
+            - redis_data:/data
+
+    minio:
+        image: quay.io/minio/minio
+        container_name: codeapi-minio
+        restart: unless-stopped
+        volumes:
+            - minio_data:/data
+        environment:
+            - MINIO_ROOT_USER=${MINIO_ACCESS_KEY:?minio access key obligatoria}
+            - MINIO_ROOT_PASSWORD=${MINIO_SECRET_KEY:?minio secret key obligatoria}
+        command: server /data
+
+volumes:
+    minio_data:
+    redis_data:
