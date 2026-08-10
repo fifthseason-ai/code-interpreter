@@ -21,3 +21,7 @@ data/
 
 # Editor config
 .vscode/
+
+# codeapi JWT signing material — never commit (keys live outside the repo)
+codeapi-*.pem
+*.pem

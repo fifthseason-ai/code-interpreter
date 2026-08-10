@@ -1,0 +1,24 @@
+# Local-only overlay for Docker Desktop / WSL2. NOT for EC2.
+#
+# On a Linux host, `cgroup: host` gives the sandbox container the real cgroup2
+# hierarchy, which NsJail needs: it creates /sys/fs/cgroup/NSJAIL.<pid>/ and writes
+# the child pid into that directory's `cgroup.procs`.
+#
+# Under Docker Desktop the container instead gets a plain **tmpfs** at
+# /sys/fs/cgroup. It is writable, so NsJail's mkdir succeeds — but the directory is
+# an ordinary folder with no controller behind it, so there is no `cgroup.procs`
+# to open and every execution dies with:
+#
+#   writeBufToFile(): Couldn't open '/sys/fs/cgroup/NSJAIL.<pid>/cgroup.procs'
+#   initParent(): Couldn't initialize cgroup 2 user namespace
+#   runChild(): Launching child process failed   -> nsjail exit 255
+#
+# The WSL2 VM runs cgroup v1 HYBRID: /sys/fs/cgroup is a tmpfs holding v1 controller
+# directories, and the real unified cgroup2 hierarchy lives at
+# /sys/fs/cgroup/unified. Mounting the plain /sys/fs/cgroup therefore changes
+# nothing — it is still the tmpfs. Mounting the *unified* subtree as the container's
+# /sys/fs/cgroup gives NsJail an actual cgroup2 hierarchy to delegate from.
+services:
+    sandbox-runner:
+        volumes:
+            - /sys/fs/cgroup/unified:/sys/fs/cgroup:rw

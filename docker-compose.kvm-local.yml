@@ -1,0 +1,30 @@
+# Local-only overlay: run the sandbox as a KVM microVM instead of direct NsJail.
+#
+# WHY. docker-compose.fifthseason.yml deliberately uses the direct-NsJail path
+# (KVM_ENABLED=false, no /dev/kvm) because the prod EC2 instance is non-metal. That
+# path needs the host's UNIFIED cgroup2 hierarchy, which Docker Desktop on Windows
+# does not provide: the WSL2 VM runs cgroup v1 HYBRID, so cgroup2 exists only at
+# /sys/fs/cgroup/unified and its subtree_control cannot take '+memory' (the memory
+# controller belongs to v1). NsJail then fails with
+# "Couldn't initialize cgroup 2 user namespace" and every execution returns empty.
+#
+# The microVM path sidesteps that entirely: the sandbox boots its own guest kernel
+# via libkrun, so it brings its own cgroup2 rather than borrowing the host's. It is
+# also the stronger isolation boundary — the fifthseason compose header itself says
+# to move to KVM "before real users arrive".
+#
+# Requires /dev/kvm (WSL2 nested virtualisation), which IS available on this machine.
+# Do NOT use this file on the non-metal EC2 instance — there is no /dev/kvm there.
+services:
+    sandbox-runner:
+        image: ${CODEAPI_IMAGE_SANDBOX_KVM:-code-interpreter-sandbox-runner:kvm}
+        # The microVM provides isolation, so the container no longer needs to remount
+        # cgroupfs or unshare on the host — the two reasons the NsJail path was privileged.
+        privileged: false
+        devices:
+            - ${KVM_DEVICE_PATH:-/dev/kvm}:/dev/kvm
+        environment:
+            - KVM_ENABLED=true
+            - LAUNCHER_VCPUS=${LAUNCHER_VCPUS:-2}
+            - LAUNCHER_RAM_MIB=${LAUNCHER_RAM_MIB:-2048}
+            - LAUNCHER_LOG_LEVEL=${LAUNCHER_LOG_LEVEL:-3}
