@@ -265,10 +265,12 @@ async function uploadFile(
   logger.info(`[${INSTANCE_ID}] File ID: ${fileId} | Filename: ${filename} | Session key: ${sessionKey}`);
   await redisClient.set(`upload:${sessionKey}${session_id}${fileId}`, 'true', 'EX', env.SESSION_CACHE_TTL);
   fileUploads.inc();
+  const { size } = await minioClient.statObject(bucketName, objectName);
 
   return {
     filename,
     fileId,
+    size,
   };
 }
 
