@@ -2,6 +2,7 @@ import type { ItemBucketMetadata } from 'minio';
 export interface UploadResult {
   filename: string;
   fileId: string;
+  size?: number;
 }
 
 export type SimpleObject = string;
